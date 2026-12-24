@@ -186,6 +186,22 @@ ble_l2cap_coc_rx_fn(struct ble_l2cap_chan *chan)
     rx = &chan->coc_rx;
     BLE_HS_DBG_ASSERT(rx != NULL);
 
+    /* Peer sent LE frame without having credits, disconnect */
+    if (rx->credits == 0) {
+        BLE_HS_LOG(ERROR, "LE frame received with no credits\n");
+        ble_l2cap_disconnect(chan);
+        return BLE_HS_EBADDATA;
+    }
+
+    /* Peer may still have credits left while application has not provided
+     * new SDU buffer yet. There is no place to store data, disconnect.
+     */
+    if (rx->sdu == NULL) {
+        BLE_HS_LOG(ERROR, "LE frame received with no SDU buffer\n");
+        ble_l2cap_disconnect(chan);
+        return BLE_HS_ENOMEM;
+    }
+
     om_total = OS_MBUF_PKTLEN(*om);
 
     /* First LE frame */
@@ -210,28 +226,45 @@ ble_l2cap_coc_rx_fn(struct ble_l2cap_chan *chan)
         BLE_HS_LOG(DEBUG, "sdu_len=%d, received LE frame=%d, credits=%d\n",
                    sdu_len, om_total, rx->credits);
 
+        if (om_total - BLE_L2CAP_SDU_SIZE > sdu_len) {
+            /* Disconnect peer with invalid behaviour */
+            BLE_HS_LOG(ERROR, "Payload larger than expected (%d>%d)\n",
+                       om_total - BLE_L2CAP_SDU_SIZE, sdu_len);
+            ble_l2cap_disconnect(chan);
+            return BLE_HS_EBADDATA;
+        }
+
         os_mbuf_adj(*om , BLE_L2CAP_SDU_SIZE);
 
         rc = os_mbuf_appendfrom(rx->sdu, *om, 0, om_total - BLE_L2CAP_SDU_SIZE);
         if (rc != 0) {
-            /* FIXME: User shall give us big enough buffer.
-             * need to handle it better
-             */
-            BLE_HS_LOG(INFO, "Could not append data rc=%d\n", rc);
-            assert(0);
+            BLE_HS_LOG(ERROR, "Could not append data rc=%d\n", rc);
+            rx->data_offset = 0;
+            ble_l2cap_disconnect(chan);
+            return BLE_HS_ENOMEM;
         }
 
         /* In RX case data_offset keeps incoming SDU len */
         rx->data_offset = sdu_len;
 
     } else {
-        BLE_HS_LOG(DEBUG, "Continuation...received %d\n", (*om)->om_len);
+        BLE_HS_LOG(DEBUG, "Continuation...received %d\n", om_total);
+
+        if (OS_MBUF_PKTLEN(rx->sdu) + om_total > rx->data_offset) {
+            /* Disconnect peer with invalid behaviour */
+            BLE_HS_LOG(ERROR, "Payload larger than expected (%d>%d)\n",
+                       OS_MBUF_PKTLEN(rx->sdu) + om_total, rx->data_offset);
+            rx->data_offset = 0;
+            ble_l2cap_disconnect(chan);
+            return BLE_HS_EBADDATA;
+        }
 
         rc  = os_mbuf_appendfrom(rx->sdu, *om, 0, om_total);
         if (rc != 0) {
-            /* FIXME: need to handle it better */
-            BLE_HS_LOG(DEBUG, "Could not append data rc=%d\n", rc);
-            assert(0);
+            BLE_HS_LOG(ERROR, "Could not append data rc=%d\n", rc);
+            rx->data_offset = 0;
+            ble_l2cap_disconnect(chan);
+            return BLE_HS_ENOMEM;
         }
     }
 
@@ -363,6 +396,8 @@ ble_l2cap_coc_cleanup_chan(struct ble_hs_conn *conn, struct ble_l2cap_chan *chan
     if (chan->psm == 0) {
             return;
     }
+
+    ble_l2cap_sig_coc_chan_freed(chan);
 
     ble_l2cap_event_coc_disconnected(chan);
 
